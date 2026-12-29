@@ -3,6 +3,28 @@ import { WEBUI_HTML } from "./webui.js";
 
 const CAR_ID_RE = /^[a-z0-9-]{6,32}$/;
 const MAX_BODY_BYTES = 32768;
+const DAY_MS = 86400000;
+const SCHEDULE_GRACE_MS = 5 * 60 * 1000;
+
+// All cars share one free daily allowance, so none may use up much of it. Far more than normal use needs.
+const MAX_PHONE_REQUESTS_PER_DAY = 5000;
+const MAX_CAR_MESSAGES_PER_DAY = 15000;
+const MAX_STATUSES_PER_DAY = 8000;
+const MAX_PHONE_SOCKETS = 10;
+const MAX_KEPT_CHARS = 16384; // of a status or an answer. A real one has about 3000.
+const MAX_SEALED_REQUEST_CHARS = 65536;
+
+// Android can share a place with OzO by opening its page with the place in the address. This keeps it on the phone:
+// without it, the relay would see the place.
+const SERVICE_WORKER = `self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", e => {
+  const url = new URL(e.request.url);
+  if (e.request.mode === "navigate" && url.search.includes("shared_")) {
+    e.respondWith(Response.redirect(url.pathname + "#share=" + encodeURIComponent(url.search), 302));
+  }
+});
+`;
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="44" fill="#080e1c"/><circle cx="96" cy="96" r="64" fill="none" stroke="#38bdf8" stroke-width="10" opacity="0.28"/><circle cx="96" cy="96" r="46" fill="none" stroke="#38bdf8" stroke-width="8"/><circle cx="96" cy="96" r="18" fill="#10b981"/></svg>`;
 
@@ -15,6 +37,33 @@ function jsonResp(status, obj) {
       "X-Content-Type-Options": "nosniff"
     }
   });
+}
+
+/** The page holds the key to the car, so it runs no script but its own and sends nothing anywhere else. */
+function pageResp(html, url) {
+  const nonce = randomHex(16);
+  const sockets = `wss://${url.host}` + (url.protocol === "http:" ? ` ws://${url.host}` : ""); // http: only while developing
+  return new Response(html.replace("<script>", `<script nonce="${nonce}">`), {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+        `img-src 'self' data:; connect-src 'self' ${sockets}; manifest-src 'self'; worker-src 'self'; ` +
+        `base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+    }
+  });
+}
+
+function dailyLimitResp() {
+  const retryAtMs = (Math.floor(Date.now() / DAY_MS) + 1) * DAY_MS;
+  const resp = jsonResp(429, {
+    ok: false, error: "DAILY_LIMIT", retryAtMs,
+    message: "This car has used up its share of the relay for today. On the same Wi-Fi, the remote still works."
+  });
+  resp.headers.set("Retry-After", String(Math.ceil((retryAtMs - Date.now()) / 1000)));
+  return resp;
 }
 
 function extractBearer(req) {
@@ -85,6 +134,12 @@ export default {
       });
     }
 
+    if (path === "/sw.js") {
+      return new Response(SERVICE_WORKER, {
+        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" }
+      });
+    }
+
     if (path === "/manifest.json") {
       return jsonResp(200, {
         name: "OzO Assist Remote",
@@ -116,14 +171,7 @@ export default {
     const pageMatch = path.match(/^\/c\/([a-z0-9-]{6,32})\/?$/);
     if (pageMatch && request.method === "GET") {
       const carId = pageMatch[1];
-      const html = WEBUI_HTML.replace('href="/manifest.json"', `href="/c/${carId}/manifest.json"`);
-      return new Response(html, {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff"
-        }
-      });
+      return pageResp(WEBUI_HTML.replace('href="/manifest.json"', `href="/c/${carId}/manifest.json"`), url);
     }
 
     // Phone real-time WebSocket: /c/<carId>/ws
@@ -174,11 +222,87 @@ export default {
   }
 };
 
+/**
+ * One per car. Cars from OzO Assist 1.3.0 on talk to their phones in sealed messages that this relay can't read:
+ * /api/sealed, "sealed", "sealed_res" and "sealed_state". Everything else that carries a token, a command or a readable
+ * state is for older cars and can go once none of them is left.
+ */
 export class CarRelayDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.pendingRpcs = new Map();
     this.wsTickets = new Map(); // single-use 60s read-only WS tickets -> expiresAtMs
+    this.usage = null;
+    this.keepMs = (Number(env.KEEP_DAYS) || 30) * DAY_MS;
+  }
+
+  /** Counts one phone request or car message. True once this car has used up its share of the day. */
+  async overLimit(who, max) {
+    const day = Math.floor(Date.now() / DAY_MS);
+    if (this.usage?.day !== day) {
+      const kept = await this.ctx.storage.get("usage");
+      this.usage = kept?.day === day ? kept : { day, phone: 0, car: 0 };
+    }
+    const count = ++this.usage[who];
+    if (count > max) return true;
+    // The object forgets the rest when it sleeps. For the car that's fine: its messages cost a 20th of a request, only
+    // a flood matters, and a flood keeps it awake.
+    if (who === "phone" || count % 20 === 0) await this.ctx.storage.put("usage", this.usage);
+    return false;
+  }
+
+  /**
+   * Keeps the car's last status. False if it is no real one, if the car sent far too many today (each costs a write), or
+   * if it comes too late, because the owner has just signed out all phones.
+   */
+  async keepStatus(key, status) {
+    const day = Math.floor(Date.now() / DAY_MS);
+    const kept = await this.ctx.storage.get([key, "revoked"]);
+    const before = kept.get(key);
+    const count = before?.day === day ? before.count + 1 : 1;
+    if (kept.get("revoked") || count > MAX_STATUSES_PER_DAY || JSON.stringify(status).length > MAX_KEPT_CHARS) return false;
+    await this.ctx.storage.put(key, { ...status, day, count });
+    return true;
+  }
+
+  async lastContactMs() {
+    if (this.ctx.getWebSockets("car").length > 0) return Date.now();
+    const kept = await this.ctx.storage.get(["lastSeenMs", "lastState", "lastSealed", "revoked"]);
+    return Math.max(...[
+      kept.get("lastSeenMs"), kept.get("lastState")?.lastSeenMs, kept.get("lastSealed")?.atMs, kept.get("revoked")
+    ].map(ms => Number(ms) || 0));
+  }
+
+  /** The only alarm of this car: for the next try of a planned climate start, or to forget the car if that is due first. */
+  async setNextAlarm() {
+    const now = Date.now();
+    const forgetAtMs = await this.lastContactMs() + this.keepMs;
+    if (forgetAtMs <= now) return this.forgetCar();
+    const sched = await this.ctx.storage.get("scheduledPrecond");
+    const tryAtMs = !sched ? Infinity
+      : sched.triggerAtMs > now ? sched.triggerAtMs
+      : Math.min(now + 30000, sched.triggerAtMs + SCHEDULE_GRACE_MS);
+    await this.ctx.storage.setAlarm(Math.min(forgetAtMs, tryAtMs));
+  }
+
+  async forgetCar() {
+    for (const phoneWs of this.ctx.getWebSockets("phone")) {
+      try { phoneWs.close(1000, "forgotten"); } catch (_) {}
+    }
+    this.usage = null;
+    this.wsTickets.clear();
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+
+  /** What phones may know about a planned climate start: all but the grant that older cars accept as permission. */
+  async scheduleInfo() {
+    const kept = await this.ctx.storage.get(["scheduledPrecond", "lastScheduleResult"]);
+    const { grant, ...shown } = kept.get("scheduledPrecond") || {};
+    return {
+      scheduledPrecond: shown.scheduleId ? shown : null,
+      lastScheduleResult: kept.get("lastScheduleResult") || null
+    };
   }
 
   consumeWsTicket(ticket) {
@@ -229,6 +353,7 @@ export class CarRelayDO extends DurableObject {
       } else if (adminToken.length >= 32) {
         await this.ctx.storage.put("adminHash", await sha256Hex(adminToken));
       }
+      if (await this.overLimit("car", MAX_CAR_MESSAGES_PER_DAY)) return dailyLimitResp();
 
       // Close any stale car sockets before accepting the new one
       for (const oldWs of this.ctx.getWebSockets("car")) {
@@ -239,8 +364,9 @@ export class CarRelayDO extends DurableObject {
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server, ["car"]);
       await this.ctx.storage.put("lastSeenMs", Date.now());
+      if (await this.ctx.storage.getAlarm() === null) await this.setNextAlarm();
       return new Response(null, {
-        status: 101, webSocket: client, headers: { "X-Ozo-Relay-Snapshot": "1" }
+        status: 101, webSocket: client, headers: { "X-Ozo-Relay-Snapshot": "1", "X-Ozo-Relay-Sealed": "1" }
       });
     }
 
@@ -259,11 +385,21 @@ export class CarRelayDO extends DurableObject {
         authed = hdrToken.length >= 32 && !!storedHash && constantTimeEqualHex(storedHash, await sha256Hex(hdrToken));
       }
       if (!authed) return jsonResp(401, { ok: false, error: "UNAUTHORIZED" });
+      const phones = this.ctx.getWebSockets("phone");
+      for (const oldWs of phones.slice(0, Math.max(0, phones.length + 1 - MAX_PHONE_SOCKETS))) {
+        try { oldWs.close(1000, "too many phones"); } catch (_) {}
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server, ["phone"]);
       const cached = await this.ctx.storage.get("lastState");
+      const sealed = await this.ctx.storage.get("lastSealed");
       const carOnline = this.ctx.getWebSockets("car").length > 0;
+      if (sealed) {
+        try {
+          server.send(JSON.stringify({ type: "sealed", last: sealed.text, online: carOnline, ...await this.scheduleInfo() }));
+        } catch (_) {}
+      }
       if (cached) {
         try {
           server.send(JSON.stringify({ type: "state", state: { ...cacheSnapshot(cached, cached.lastSeenMs), online: carOnline } }));
@@ -299,9 +435,10 @@ export class CarRelayDO extends DurableObject {
           return jsonResp(401, { ok: false, error: "UNAUTHORIZED" });
         }
       }
-      await this.ctx.storage.put("revoked", true);
-      await this.ctx.storage.delete(["lastState", "lastSeenMs", "tokenHash", "adminHash", "scheduledPrecond", "lastScheduleResult"]);
-      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      // Kept for a while, so that signed-out phones learn why
+      await this.ctx.storage.put("revoked", Date.now());
+      await this.setNextAlarm();
       for (const oldWs of this.ctx.getWebSockets("car")) {
         try { oldWs.close(1000, "revoked"); } catch (_) {}
       }
@@ -319,32 +456,49 @@ export class CarRelayDO extends DurableObject {
     }
     const storedHash = await this.ctx.storage.get("tokenHash");
     if (!storedHash) {
-      return jsonResp(404, { ok: false, error: "CAR_NOT_REGISTERED", message: "Car has not connected to this relay yet." });
+      return jsonResp(404, { ok: false, error: "CAR_NOT_REGISTERED", message: "The car hasn't been online for a while. It shows up here as soon as it is." });
     }
     const providedHash = await sha256Hex(token);
     if (!constantTimeEqualHex(storedHash, providedHash)) {
       return jsonResp(401, { ok: false, error: "UNAUTHORIZED" });
     }
+    if (await this.overLimit("phone", MAX_PHONE_REQUESTS_PER_DAY)) return dailyLimitResp();
 
     const carSockets = this.ctx.getWebSockets("car");
     const carWs = carSockets.length > 0 ? carSockets[carSockets.length - 1] : null;
 
-    const attachScheduleMeta = async (payload) => {
-      if (!payload || typeof payload !== "object") return payload;
-      const sched = await this.ctx.storage.get("scheduledPrecond");
-      const lastScheduleResult = await this.ctx.storage.get("lastScheduleResult");
-      const publicSched = sched && sched.scheduleId
-        ? { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset || "cool" }
-        : null;
-      return { ...payload, scheduledPrecond: publicSched, lastScheduleResult: lastScheduleResult || null };
-    };
+    const attachScheduleMeta = async (payload) =>
+      payload && typeof payload === "object" ? { ...payload, ...await this.scheduleInfo() } : payload;
+
+    // A message that only the car can open, and an answer that only the phone can open. With orLast, the phone gets the
+    // last status the car left here when the car doesn't answer.
+    if (request.method === "POST" && apiPath === "/api/sealed") {
+      const rawBody = await request.text();
+      if (rawBody.length > MAX_SEALED_REQUEST_CHARS) return jsonResp(413, { ok: false, error: "PAYLOAD_TOO_LARGE" });
+      let msg;
+      try { msg = JSON.parse(rawBody); } catch (_) {}
+      if (typeof msg?.text !== "string") return jsonResp(400, { ok: false, error: "INVALID_JSON" });
+      if (carWs) {
+        try {
+          const answer = await this.ask(carWs, { type: "sealed", text: msg.text }, msg.orLast ? 8000 : 12000);
+          return jsonResp(200, { answer, ...(msg.orLast ? await this.scheduleInfo() : {}) });
+        } catch (_) {}
+      }
+      if (msg.orLast) {
+        const last = await this.ctx.storage.get("lastSealed");
+        return jsonResp(200, { last: last?.text || null, ...await this.scheduleInfo() });
+      }
+      return carWs
+        ? jsonResp(504, { ok: false, error: "CAR_TIMEOUT", message: "Car did not respond in time (may have lost signal or gone to sleep)." })
+        : jsonResp(503, { ok: false, error: "CAR_OFFLINE", message: "Car is currently sleeping or offline." });
+    }
 
     if (request.method === "GET" && apiPath === "/api/state") {
       if (carWs) {
         try {
           const res = await this.sendRpc(carWs, "GET", "/api/state", token, "", 8000);
           if (res.status === 200 && res.body?.carId) {
-            await this.ctx.storage.put("lastState", cacheSnapshot(res.body, Date.now()));
+            await this.keepStatus("lastState", cacheSnapshot(res.body, Date.now()));
           }
           const bodyWithSched = res.status === 200 ? await attachScheduleMeta(res.body) : res.body;
           return jsonResp(res.status, bodyWithSched);
@@ -389,12 +543,14 @@ export class CarRelayDO extends DurableObject {
 
     if (request.method === "POST" && apiPath === "/api/schedule") {
       const rawBody = await request.text();
-      if (rawBody.length > 2048) return jsonResp(413, { ok: false, error: "PAYLOAD_TOO_LARGE" });
+      if (rawBody.length > 4096) return jsonResp(413, { ok: false, error: "PAYLOAD_TOO_LARGE" });
       let cfg;
       try { cfg = JSON.parse(rawBody); } catch (_) { return jsonResp(400, { ok: false, error: "INVALID_JSON" }); }
+      // Checked again right before writing: all phones may have been signed out while the request was still coming in
+      const signedOut = async () => await this.ctx.storage.get("revoked") && jsonResp(401, { ok: false, error: "CAR_REVOKED" });
       if (cfg.clear) {
         await this.ctx.storage.delete("scheduledPrecond");
-        await this.ctx.storage.deleteAlarm();
+        await this.setNextAlarm();
         return jsonResp(200, { ok: true, message: "Scheduled pre-conditioning cleared." });
       }
       const triggerAtMs = Number(cfg.triggerAtMs);
@@ -404,10 +560,20 @@ export class CarRelayDO extends DurableObject {
         return jsonResp(400, { ok: false, error: "INVALID_SCHEDULE_TIME", message: "Schedule must be 1 min to 7 days in the future." });
       }
       const scheduleId = crypto.randomUUID();
+      if (typeof cfg.text === "string") {
+        // Sealed: only the car learns what to do. The relay just delivers it on time.
+        const refused = await signedOut();
+        if (refused) return refused;
+        await this.ctx.storage.put("scheduledPrecond", { scheduleId, triggerAtMs, text: cfg.text });
+        await this.setNextAlarm();
+        return jsonResp(200, { ok: true, scheduleId, triggerAtMs, message: "Scheduled." });
+      }
       // Never store the raw reusable command token in DO durable storage; bind an expiring HMAC grant solely to this schedule.
       const grant = await hmacSha256Hex(token, `sched:${scheduleId}:${triggerAtMs}:${preset}`);
+      const refused = await signedOut();
+      if (refused) return refused;
       await this.ctx.storage.put("scheduledPrecond", { scheduleId, triggerAtMs, preset, grant });
-      await this.ctx.storage.setAlarm(triggerAtMs);
+      await this.setNextAlarm();
       return jsonResp(200, { ok: true, scheduleId, triggerAtMs, preset, message: `Scheduled ${preset} cabin pre-conditioning.` });
     }
 
@@ -438,10 +604,9 @@ export class CarRelayDO extends DurableObject {
     return jsonResp(405, { ok: false, error: "METHOD_NOT_ALLOWED" });
   }
 
-  sendRpc(carWs, method, path, token, body, timeoutMs) {
+  /** Sends the car a message and waits for its answer. */
+  ask(carWs, message, timeoutMs) {
     const id = crypto.randomUUID();
-    const sentAtMs = Date.now();
-    const expiresAtMs = sentAtMs + timeoutMs;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
@@ -449,13 +614,18 @@ export class CarRelayDO extends DurableObject {
       }, timeoutMs);
       this.pendingRpcs.set(id, { ws: carWs, resolve, reject, timer });
       try {
-        carWs.send(JSON.stringify({ type: "rpc", id, method, path, token, body, sentAtMs, expiresAtMs }));
+        carWs.send(JSON.stringify({ ...message, id }));
       } catch (err) {
         clearTimeout(timer);
         this.pendingRpcs.delete(id);
         reject(err);
       }
     });
+  }
+
+  sendRpc(carWs, method, path, token, body, timeoutMs) {
+    const sentAtMs = Date.now();
+    return this.ask(carWs, { type: "rpc", method, path, token, body, sentAtMs, expiresAtMs: sentAtMs + timeoutMs }, timeoutMs);
   }
 
   async webSocketMessage(ws, message) {
@@ -464,26 +634,42 @@ export class CarRelayDO extends DurableObject {
     const carSockets = this.ctx.getWebSockets("car");
     const activeCarWs = carSockets.length > 0 ? carSockets[carSockets.length - 1] : null;
     if (!activeCarWs || ws !== activeCarWs) {
+      if (!carSockets.includes(ws)) ws.close(1008, "read only");
+      return;
+    }
+    if (await this.overLimit("car", MAX_CAR_MESSAGES_PER_DAY)) {
+      ws.close(1008, "daily limit");
       return;
     }
 
     let msg;
     try { msg = JSON.parse(message); } catch (_) { return; }
 
-    if (msg.type === "state" && msg.state && typeof msg.state === "object") {
-      const lastSeenMs = Date.now();
-      await this.ctx.storage.put("lastState", cacheSnapshot(msg.state, lastSeenMs));
+    if (msg.type === "sealed_state" && typeof msg.text === "string") {
+      if (!await this.keepStatus("lastSealed", { text: msg.text, atMs: Date.now() })) return;
       const phones = this.ctx.getWebSockets("phone");
       if (phones.length === 0) return;
-      const sched = await this.ctx.storage.get("scheduledPrecond");
-      const lastScheduleResult = await this.ctx.storage.get("lastScheduleResult");
-      const publicSched = sched && sched.scheduleId
-        ? { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset || "cool" }
-        : null;
+      const push = JSON.stringify({ type: "sealed", last: msg.text, online: true, ...await this.scheduleInfo() });
+      for (const pws of phones) {
+        try { pws.send(push); } catch (_) {}
+      }
+      return;
+    }
+
+    if (msg.type === "sealed_res") {
+      this.settle(ws, msg.id, String(msg.text || ""));
+      return;
+    }
+
+    if (msg.type === "state" && msg.state && typeof msg.state === "object") {
+      const lastSeenMs = Date.now();
+      if (!await this.keepStatus("lastState", cacheSnapshot(msg.state, lastSeenMs))) return;
+      const phones = this.ctx.getWebSockets("phone");
+      if (phones.length === 0) return;
       // Broadcast live telemetry update to all connected phone WebSockets immediately
       const pushPayload = JSON.stringify({
         type: "state",
-        state: { ...msg.state, online: true, lastSeenMs, scheduledPrecond: publicSched, lastScheduleResult: lastScheduleResult || null }
+        state: { ...msg.state, online: true, lastSeenMs, ...await this.scheduleInfo() }
       });
       for (const pws of phones) {
         try { pws.send(pushPayload); } catch (_) {}
@@ -491,99 +677,62 @@ export class CarRelayDO extends DurableObject {
       return;
     }
 
-    if (msg.type === "rpc_res" && msg.id) {
-      const pending = this.pendingRpcs.get(msg.id);
-      if (pending && pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingRpcs.delete(msg.id);
-        pending.resolve({ status: Number(msg.status) || 200, body: msg.body || { ok: false } });
-      }
+    if (msg.type === "rpc_res") {
+      this.settle(ws, msg.id, { status: Number(msg.status) || 200, body: msg.body || { ok: false } });
     }
   }
 
-  sendScheduledRpc(carWs, sched, opId, timeoutMs) {
-    const id = crypto.randomUUID();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpcs.delete(id);
-        reject(new Error("timeout"));
-      }, timeoutMs);
-      this.pendingRpcs.set(id, { ws: carWs, resolve, reject, timer });
-      try {
-        carWs.send(JSON.stringify({
-          type: "scheduled_rpc",
-          id,
-          scheduleId: sched.scheduleId,
-          triggerAtMs: sched.triggerAtMs,
-          preset: sched.preset || "cool",
-          grant: sched.grant,
-          opId
-        }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingRpcs.delete(id);
-        reject(err);
-      }
-    });
+  settle(ws, id, answer) {
+    const pending = this.pendingRpcs.get(id);
+    if (!pending || pending.ws !== ws) return;
+    clearTimeout(pending.timer);
+    this.pendingRpcs.delete(id);
+    pending.resolve(answer);
   }
 
   async alarm() {
+    await this.runSchedule();
+    await this.setNextAlarm();
+  }
+
+  /** Leaves the schedule in place as long as it should be tried again. */
+  async runSchedule() {
     const sched = await this.ctx.storage.get("scheduledPrecond");
-    if (!sched || !sched.scheduleId) return;
-    const now = Date.now();
-    if (now < sched.triggerAtMs - 1000) {
-      await this.ctx.storage.setAlarm(sched.triggerAtMs);
-      return;
-    }
-    const graceDeadline = sched.triggerAtMs + 5 * 60 * 1000;
-    if (now > graceDeadline) {
-      await this.ctx.storage.delete("scheduledPrecond");
-      await this.ctx.storage.put("lastScheduleResult", { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset, status: "MISSED_EXPIRED", ts: now });
-      return;
-    }
-    const opId = "alarm-" + sched.scheduleId;
+    if (!sched || Date.now() < sched.triggerAtMs - 1000) return;
     const carSockets = this.ctx.getWebSockets("car");
     const carWs = carSockets.length > 0 ? carSockets[carSockets.length - 1] : null;
 
-    if (!carWs || !sched.grant) {
-      const latest = await this.ctx.storage.get("scheduledPrecond");
-      if (!latest || latest.scheduleId !== sched.scheduleId) return;
-      if (now < graceDeadline) {
-        await this.ctx.storage.setAlarm(Math.min(graceDeadline, now + 30000));
-        await this.ctx.storage.put("lastScheduleResult", { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset, status: "WAITING_FOR_CAR", ts: now });
-      } else {
-        await this.ctx.storage.delete("scheduledPrecond");
-        await this.ctx.storage.put("lastScheduleResult", { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset, status: "MISSED_CAR_OFFLINE", ts: now });
-      }
-      return;
-    }
-    try {
-      const res = await this.sendScheduledRpc(carWs, sched, opId, 10000);
-      const ok = res.status === 200 && res.body && res.body.ok;
-      // Atomic schedule-ID check before deleting so an older alarm never wipes a newer replacement schedule
-      const latest = await this.ctx.storage.get("scheduledPrecond");
-      if (latest && latest.scheduleId === sched.scheduleId) {
-        await this.ctx.storage.delete("scheduledPrecond");
-      }
-      await this.ctx.storage.put("lastScheduleResult", {
-        scheduleId: sched.scheduleId,
-        triggerAtMs: sched.triggerAtMs,
-        preset: sched.preset,
-        status: ok ? "EXECUTED" : ("REJECTED:" + (res.body?.error || res.status)),
-        ts: Date.now()
-      });
-    } catch (_) {
-      const latest = await this.ctx.storage.get("scheduledPrecond");
-      if (!latest || latest.scheduleId !== sched.scheduleId) return;
-      const retryNow = Date.now();
-      if (retryNow < graceDeadline) {
-        await this.ctx.storage.setAlarm(Math.min(graceDeadline, retryNow + 30000));
-        await this.ctx.storage.put("lastScheduleResult", { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset, status: "RETRYING_TIMEOUT", ts: retryNow });
-      } else {
-        await this.ctx.storage.delete("scheduledPrecond");
-        await this.ctx.storage.put("lastScheduleResult", { scheduleId: sched.scheduleId, triggerAtMs: sched.triggerAtMs, preset: sched.preset, status: "FAILED_TIMEOUT", ts: retryNow });
+    let outcome;
+    let done = true;
+    if (Date.now() > sched.triggerAtMs + SCHEDULE_GRACE_MS) {
+      outcome = { status: "MISSED_EXPIRED" };
+    } else if (!carWs) {
+      outcome = { status: "WAITING_FOR_CAR" };
+      done = false;
+    } else {
+      try {
+        outcome = await this.deliverSchedule(carWs, sched);
+      } catch (_) {
+        outcome = { status: "RETRYING_TIMEOUT" };
+        done = false;
       }
     }
+    // Someone may have changed the schedule in the meantime. Then this result no longer matters.
+    const latest = await this.ctx.storage.get("scheduledPrecond");
+    if (latest?.scheduleId !== sched.scheduleId) return;
+    const { grant, ...shown } = sched;
+    await this.ctx.storage.put("lastScheduleResult", { ...shown, ...outcome, ts: Date.now() });
+    if (done) await this.ctx.storage.delete("scheduledPrecond");
+  }
+
+  async deliverSchedule(carWs, sched) {
+    if (sched.text) {
+      const answer = await this.ask(carWs, { type: "sealed", text: sched.text, scheduled: true }, 10000);
+      return { status: "DELIVERED", answer: answer.length <= MAX_KEPT_CHARS ? answer : null };
+    }
+    const { scheduleId, triggerAtMs, preset, grant } = sched;
+    const res = await this.ask(carWs, { type: "scheduled_rpc", scheduleId, triggerAtMs, preset, grant, opId: "alarm-" + scheduleId }, 10000);
+    return { status: res.status === 200 && res.body?.ok ? "EXECUTED" : ("REJECTED:" + (res.body?.error || res.status)).slice(0, 100) };
   }
 
   async webSocketClose(ws) {

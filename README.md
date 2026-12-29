@@ -2,7 +2,7 @@
 
 Your own private relay for the **OzO Assist** phone remote on a BYD DiLink 5 car. With it, your phone can reach the car over 4G/5G, and it still shows the car's last state while the car sleeps.
 
-OzO Assist already uses OzO's shared relay by default. Deploy this one if you'd rather the car's data passes only through your own Cloudflare account. It fits in Cloudflare's free plan.
+OzO Assist already uses OzO's shared relay by default. Deploy this one if you'd rather depend on nobody else: it runs in your own Cloudflare account and fits in the free plan.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sakromera/ozo-assist-relay)
 
@@ -14,10 +14,15 @@ OzO Assist already uses OzO's shared relay by default. Deploy this one if you'd 
 4. In the car, open **OzO Assist → Settings → Phone → Use it from anywhere**, choose **My own relay**, type the address and tap **Save**.
 5. Turn on **Phone remote**, choose **Anywhere**, and scan the pairing code with your phone.
 
+## Update
+
+If OzO Assist says that your relay is too old, delete the Worker in your Cloudflare dashboard and the copy in your GitHub account, then set it up again.
+
 ## Privacy
 
-- The relay stores a hash of your phones' sign-in code. It caches the car's latest status, which can include parked location, so you can see it while the car sleeps. Live sign-ins and commands also pass through the relay.
-- The car checks the sign-in code itself on every command.
-- **Sign out all phones** in the car issues fresh pairing credentials and requests that the old cached data be cleared.
+- From OzO Assist 1.3.0 on, car and phone encrypt everything with a key from the code on the car's screen. The relay never gets that key, so it can neither read what passes through nor give commands. Older versions still work, but the relay could read their messages.
+- The relay keeps the car's last status, which can include where it is parked, so that you can see it while the car sleeps. It also keeps a planned climate start, how often it was used today, and hashes of the sign-ins.
+- **Sign out all phones** in the car deletes all of it. So do 30 days without the car. To change that number, edit `KEEP_DAYS` in `wrangler.toml`.
+- The relay also delivers the page on your phone. Turn on two-factor sign-in for your Cloudflare account, so that nobody else can change it.
 
 This repository is a copy of `ozo-assist/relay` from the OzO Assist sources and is updated from there.

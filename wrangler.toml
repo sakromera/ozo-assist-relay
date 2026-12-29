@@ -2,6 +2,10 @@ name = "ozo-assist-relay"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
+[vars]
+# A car that stays away this long is forgotten, with everything kept about it
+KEEP_DAYS = 30
+
 [durable_objects]
 bindings = [
   { name = "CAR_DO", class_name = "CarRelayDO" }
