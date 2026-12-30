@@ -5,6 +5,8 @@ compatibility_date = "2025-01-01"
 [vars]
 # A car that stays away this long is forgotten, with everything kept about it
 KEEP_DAYS = 30
+# A car that is gone this long has been left, so its phones get the note it has prepared for that
+GONE_SECONDS = 90
 
 [durable_objects]
 bindings = [

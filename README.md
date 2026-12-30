@@ -1,6 +1,6 @@
 # OzO Assist Relay
 
-Your own private relay for the **OzO Assist** phone remote on a BYD DiLink 5 car. With it, your phone can reach the car over 4G/5G, and it still shows the car's last state while the car sleeps.
+Your own private relay for the **OzO Assist** phone remote on a BYD DiLink 5 car. With it, your phone can reach the car over 4G/5G, and it still shows the car's last state while the car sleeps. It also sends notifications to your phone, for example when you leave a window open.
 
 OzO Assist already uses OzO's shared relay by default. Deploy this one if you'd rather depend on nobody else: it runs in your own Cloudflare account and fits in the free plan.
 
@@ -21,7 +21,7 @@ The page on your phone comes from your relay, so it only changes when you renew 
 ## Privacy
 
 - From OzO Assist 1.3.0 on, car and phone encrypt everything with a key from the code on the car's screen. The relay never gets that key, so it can neither read what passes through nor give commands. Older versions still work, but the relay could read their messages.
-- The relay keeps the car's last status, which can include where it is parked, so that you can see it while the car sleeps. It also keeps a planned climate start, how often it was used today, and hashes of the sign-ins.
+- The relay keeps the car's last status, which can include where it is parked, so that you can see it while the car sleeps. It also keeps a planned climate start, a place that you sent to the sleeping car, how often it was used today, and hashes of the sign-ins. With notifications on, it keeps your phone's address for them, and sends them through Apple, Google, Microsoft or Mozilla. None of them can read what they say.
 - **Sign out all phones** in the car deletes all of it. So do 30 days without the car. To change that number, edit `KEEP_DAYS` in `wrangler.toml`.
 - The relay also delivers the page on your phone. Turn on two-factor sign-in for your Cloudflare account, so that nobody else can change it.
 

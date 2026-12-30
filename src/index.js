@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { WEBUI_HTML } from "./webui.js";
+import { newSender, notify, phoneAddress } from "./push.js";
+import { ICON_PNG, WEBUI_HTML } from "./webui.js";
 
 const CAR_ID_RE = /^[a-z0-9-]{6,32}$/;
 const MAX_BODY_BYTES = 32768;
@@ -11,12 +12,20 @@ const MAX_PHONE_REQUESTS_PER_DAY = 5000;
 const MAX_CAR_MESSAGES_PER_DAY = 15000;
 const MAX_STATUSES_PER_DAY = 8000;
 const MAX_PHONE_SOCKETS = 10;
+const MAX_NOTES_PER_DAY = 100;
+const MAX_NOTIFIED_PHONES = 10;
 const MAX_KEPT_CHARS = 16384; // of a status or an answer. A real one has about 3000.
 const MAX_SEALED_REQUEST_CHARS = 65536;
+const MAX_NOTE_CHARS = 2700; // so that it fits into a notification, which holds 4096 bytes
+
+// A car that says nothing for this long is gone, even if its connection still looks open
+const SILENT_MS = 5 * 60 * 1000;
+const LATER_KEEP_MS = 7 * DAY_MS;
+const LATER_TRIES = 10;
 
 // Keeps the page on the phone, so that it opens at once and without signal. A newer one is fetched meanwhile and shows the
 // next time. Android can also share a place with OzO by opening its page with the place in the address. That stays on the
-// phone, too: without this, the relay would see it.
+// phone, too: without this, the relay would see it. And it shows notifications. Only the phone can open what is in them.
 const SERVICE_WORKER = `const page = self.registration.scope;
 const fetchPage = () => fetch(page, { cache: "no-store" });
 async function keep(res) {
@@ -36,6 +45,36 @@ self.addEventListener("fetch", e => {
     e.waitUntil(newest.then(keep).catch(() => {}));
     e.respondWith(caches.match(page).catch(() => null).then(kept => kept || newest));
   }
+});
+
+// The key and the language that the page left here
+const forNotes = () => new Promise((done, fail) => {
+  const request = indexedDB.open("ozo", 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("phone");
+  request.onerror = () => fail(request.error);
+  request.onsuccess = () => {
+    const read = request.result.transaction("phone").objectStore("phone").get(new URL(page).pathname);
+    read.onsuccess = () => done(read.result);
+    read.onerror = () => fail(read.error);
+  };
+});
+async function openNote(text) {
+  const { key, lang } = await forNotes();
+  const bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  const how = { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: new TextEncoder().encode("note") };
+  const note = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt(how, key, bytes.slice(12))));
+  if (Date.now() - note.atMs > 86400000) throw new Error("Too old");
+  return { lang, tag: note.tag, said: note[lang] || note.en };
+}
+self.addEventListener("push", e => e.waitUntil((async () => {
+  // Phones want to see something for every notification, so also for one that doesn't open
+  const { lang, tag, said: [title, body] } = await openNote(e.data.json().text)
+    .catch(() => ({ lang: "en", tag: "news", said: ["Your car has news", "Tap to open OzO."] }));
+  await self.registration.showNotification(title, { body, tag, lang, dir: lang === "ar" ? "rtl" : "ltr", icon: "/icon-180.png" });
+})()));
+self.addEventListener("notificationclick", e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window" }).then(([open]) => open ? open.focus() : self.clients.openWindow(page)));
 });
 `;
 
@@ -147,6 +186,12 @@ export default {
       });
     }
 
+    if (path === "/icon-180.png") {
+      return new Response(Uint8Array.from(atob(ICON_PNG), c => c.charCodeAt(0)), {
+        headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" }
+      });
+    }
+
     if (path === "/sw.js") {
       return new Response(SERVICE_WORKER, {
         headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" }
@@ -181,11 +226,7 @@ export default {
     }
 
     // Phone PWA page: /c/<carId>
-    const pageMatch = path.match(/^\/c\/([a-z0-9-]{6,32})\/?$/);
-    if (pageMatch && request.method === "GET") {
-      const carId = pageMatch[1];
-      return pageResp(WEBUI_HTML.replace('href="/manifest.json"', `href="/c/${carId}/manifest.json"`), url);
-    }
+    if (/^\/c\/[a-z0-9-]{6,32}\/?$/.test(path) && request.method === "GET") return pageResp(WEBUI_HTML, url);
 
     // Phone real-time WebSocket: /c/<carId>/ws
     const phoneWsMatch = path.match(/^\/c\/([a-z0-9-]{6,32})\/ws$/);
@@ -247,20 +288,22 @@ export class CarRelayDO extends DurableObject {
     this.wsTickets = new Map(); // single-use 60s read-only WS tickets -> expiresAtMs
     this.usage = null;
     this.keepMs = (Number(env.KEEP_DAYS) || 30) * DAY_MS;
+    this.goneMs = (Number(env.GONE_SECONDS) || 90) * 1000;
+    this.deliveringId = null; // of the destination that the car is getting right now
   }
 
-  /** Counts one phone request or car message. True once this car has used up its share of the day. */
+  /** Counts one phone request, car message or notification. True once this car has used up its share of the day. */
   async overLimit(who, max) {
     const day = Math.floor(Date.now() / DAY_MS);
     if (this.usage?.day !== day) {
       const kept = await this.ctx.storage.get("usage");
       this.usage = kept?.day === day ? kept : { day, phone: 0, car: 0 };
     }
-    const count = ++this.usage[who];
+    const count = this.usage[who] = (this.usage[who] || 0) + 1;
     if (count > max) return true;
     // The object forgets the rest when it sleeps. For the car that's fine: its messages cost a 20th of a request, only
     // a flood matters, and a flood keeps it awake.
-    if (who === "phone" || count % 20 === 0) await this.ctx.storage.put("usage", this.usage);
+    if (who !== "car" || count % 20 === 0) await this.ctx.storage.put("usage", this.usage);
     return false;
   }
 
@@ -286,7 +329,7 @@ export class CarRelayDO extends DurableObject {
     ].map(ms => Number(ms) || 0));
   }
 
-  /** The only alarm of this car: for the next try of a planned climate start, or to forget the car if that is due first. */
+  /** The only alarm of this car, for what is due first: a planned climate start, its goodbye note, or to forget something. */
   async setNextAlarm() {
     const now = Date.now();
     const forgetAtMs = await this.lastContactMs() + this.keepMs;
@@ -295,7 +338,12 @@ export class CarRelayDO extends DurableObject {
     const tryAtMs = !sched ? Infinity
       : sched.triggerAtMs > now ? sched.triggerAtMs
       : Math.min(now + 30000, sched.triggerAtMs + SCHEDULE_GRACE_MS);
-    await this.ctx.storage.setAlarm(Math.min(forgetAtMs, tryAtMs));
+    const goodbye = await this.ctx.storage.get("goodbye");
+    const noteAtMs = !goodbye?.text ? Infinity : goodbye.goneAtMs ? goodbye.goneAtMs + this.goneMs : goodbye.checkAtMs;
+    const kept = await this.ctx.storage.get(["later", "lastLater"]);
+    const laterEndsAtMs = (kept.get("later")?.atMs ?? Infinity) + LATER_KEEP_MS;
+    const lastEndsAtMs = (kept.get("lastLater")?.ts ?? Infinity) + DAY_MS;
+    await this.ctx.storage.setAlarm(Math.min(forgetAtMs, tryAtMs, noteAtMs, laterEndsAtMs, lastEndsAtMs));
   }
 
   async forgetCar() {
@@ -308,14 +356,105 @@ export class CarRelayDO extends DurableObject {
     await this.ctx.storage.deleteAll();
   }
 
-  /** What phones may know about a planned climate start: all but the grant that older cars accept as permission. */
+  /** What waits here for the car: a planned climate start, without the grant that older cars accept as permission, and a destination. */
   async scheduleInfo() {
-    const kept = await this.ctx.storage.get(["scheduledPrecond", "lastScheduleResult"]);
+    const kept = await this.ctx.storage.get(["scheduledPrecond", "lastScheduleResult", "later", "lastLater"]);
     const { grant, ...shown } = kept.get("scheduledPrecond") || {};
+    const { text, atMs } = kept.get("later") || {};
     return {
       scheduledPrecond: shown.scheduleId ? shown : null,
-      lastScheduleResult: kept.get("lastScheduleResult") || null
+      lastScheduleResult: kept.get("lastScheduleResult") || null,
+      later: text ? { text, atMs } : null,
+      lastLater: kept.get("lastLater") || null
     };
+  }
+
+  /**
+   * The car leaves a sealed note for the case that it goes. Without a word from it for a while, its phones get that note.
+   * They get the one with this [id] only once, even if the car comes and goes because of a bad signal. [now]: the car was
+   * left, but it's still online, so they get it at once.
+   */
+  async keepGoodbye({ text, id, now }) {
+    if (typeof text === "string" && text.length <= MAX_NOTE_CHARS && !await this.ctx.storage.get("revoked")) {
+      const kept = await this.ctx.storage.get("goodbye");
+      if (kept && !kept.text && kept.id === id) return;
+      await this.ctx.storage.put("goodbye", { text, id: String(id).slice(0, 40), checkAtMs: Date.now() + SILENT_MS });
+      if (now) await this.sayGoodbye(now);
+    } else await this.ctx.storage.delete("goodbye");
+    await this.setNextAlarm();
+  }
+
+  async carIsBack() {
+    const goodbye = await this.ctx.storage.get("goodbye");
+    if (!goodbye?.goneAtMs) return;
+    await this.ctx.storage.put("goodbye", { text: goodbye.text, id: goodbye.id, checkAtMs: Date.now() + SILENT_MS });
+    await this.setNextAlarm();
+  }
+
+  async carIsGone() {
+    const goodbye = await this.ctx.storage.get("goodbye");
+    if (!goodbye?.text || goodbye.goneAtMs) return;
+    await this.ctx.storage.put("goodbye", { ...goodbye, goneAtMs: Date.now() });
+    await this.setNextAlarm();
+  }
+
+  async sayGoodbye(isDue) {
+    const goodbye = await this.ctx.storage.get("goodbye");
+    if (!goodbye?.text) return;
+    const now = Date.now();
+    if (isDue) {
+      // No need to wait
+    } else if (goodbye.goneAtMs) {
+      if (now < goodbye.goneAtMs + this.goneMs) return;
+    } else {
+      if (now < goodbye.checkAtMs) return;
+      const silentAtMs = ((await this.ctx.storage.get("lastSealed"))?.atMs || 0) + SILENT_MS;
+      if (this.ctx.getWebSockets("car").length > 0 && now < silentAtMs) {
+        await this.ctx.storage.put("goodbye", { ...goodbye, checkAtMs: silentAtMs });
+        return;
+      }
+    }
+    await this.ctx.storage.put("goodbye", { id: goodbye.id }); // it's said now
+    await this.notifyPhones(goodbye.text, "goodbye");
+  }
+
+  /** After a reconnect, the car sends its last news again, because it can't know whether they had arrived. */
+  async isNews(id) {
+    const newId = String(id || crypto.randomUUID()).slice(0, 40);
+    if (await this.ctx.storage.get("lastNews") === newId) return false;
+    await this.ctx.storage.put("lastNews", newId);
+    return true;
+  }
+
+  /** Passes a sealed note on as a notification. Another one about the same [topic] replaces it if a phone hasn't got it yet. */
+  async notifyPhones(text, topic) {
+    const kept = await this.ctx.storage.get(["sender", "phones"]);
+    const sender = kept.get("sender"), phones = kept.get("phones") || [];
+    if (!sender || !phones.length || await this.overLimit("notes", MAX_NOTES_PER_DAY)) return;
+    const options = { topic, keepSeconds: 12 * 3600, testUrl: this.env.TEST_PUSH_URL };
+    const results = await Promise.all(phones.map(phone => notify(sender, phone, JSON.stringify({ text }), options)));
+    const lost = phones.filter((_, i) => results[i] === "gone").map(phone => phone.endpoint);
+    if (!lost.length) return;
+    const now = await this.ctx.storage.get("phones") || [];
+    await this.ctx.storage.put("phones", now.filter(phone => !lost.includes(phone.endpoint)));
+  }
+
+  /** Hands the car what a phone left here while it slept. It stays until the car has answered. */
+  async deliverLater(carWs) {
+    if (this.deliveringId) return;
+    const later = await this.ctx.storage.get("later");
+    if (!later) return;
+    this.deliveringId = later.id;
+    let answer = null;
+    try { answer = await this.ask(carWs, { type: "sealed", text: later.text, later: true }, 10000); } catch (_) {}
+    this.deliveringId = null;
+    // A phone may have put something else there or cancelled it in the meantime
+    if ((await this.ctx.storage.get("later"))?.id !== later.id) return;
+    const tries = later.tries + 1;
+    if (answer === null && tries < LATER_TRIES) return this.ctx.storage.put("later", { ...later, tries });
+    await this.ctx.storage.delete("later");
+    await this.ctx.storage.put("lastLater", { text: later.text, answer: answer?.length <= MAX_KEPT_CHARS ? answer : null, ts: Date.now() });
+    await this.setNextAlarm();
   }
 
   consumeWsTicket(ticket) {
@@ -377,6 +516,7 @@ export class CarRelayDO extends DurableObject {
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server, ["car"]);
       await this.ctx.storage.put("lastSeenMs", Date.now());
+      await this.carIsBack();
       if (await this.ctx.storage.getAlarm() === null) await this.setNextAlarm();
       return new Response(null, {
         status: 101, webSocket: client, headers: { "X-Ozo-Relay-Snapshot": "1", "X-Ozo-Relay-Sealed": "1" }
@@ -506,6 +646,57 @@ export class CarRelayDO extends DurableObject {
         : jsonResp(503, { ok: false, error: "CAR_OFFLINE", message: "Car is currently sleeping or offline." });
     }
 
+    // All phones may be signed out while a request is still coming in. Checked right before writing, so that nothing is left behind.
+    const signedOut = async () => await this.ctx.storage.get("revoked") && jsonResp(401, { ok: false, error: "CAR_REVOKED" });
+    const smallBody = async () => {
+      const text = await request.text();
+      if (text.length > 8192) return {};
+      try { return JSON.parse(text) || {}; } catch (_) { return {}; }
+    };
+
+    // Notifications. GET gives the key that a phone needs to ask its maker for an address. POST { phone } keeps that address,
+    // with leave it goes again, and with test it only gets a note that the phone has sealed itself.
+    if (apiPath === "/api/push") {
+      const asked = request.method === "POST" ? await smallBody() : null;
+      const fresh = await this.ctx.storage.get("sender") ? null : await newSender();
+      const refused = await signedOut();
+      if (refused) return refused;
+      let sender = await this.ctx.storage.get("sender");
+      if (!sender) await this.ctx.storage.put("sender", sender = fresh);
+      if (!asked) return jsonResp(200, { ok: true, key: sender.publicKey });
+      const phone = phoneAddress(asked.phone);
+      if (!phone) return jsonResp(400, { ok: false, error: "INVALID_SUBSCRIPTION" });
+      if (typeof asked.test === "string") {
+        if (asked.test.length > MAX_NOTE_CHARS) return jsonResp(413, { ok: false, error: "PAYLOAD_TOO_LARGE" });
+        if (await this.overLimit("notes", MAX_NOTES_PER_DAY)) return dailyLimitResp();
+        const result = await notify(sender, phone, JSON.stringify({ text: asked.test }), { topic: "test", keepSeconds: 60, testUrl: this.env.TEST_PUSH_URL });
+        return result === "taken" ? jsonResp(200, { ok: true }) : jsonResp(502, { ok: false, error: "NOTIFICATION_REFUSED" });
+      }
+      const others = (await this.ctx.storage.get("phones") || []).filter(other => other.endpoint !== phone.endpoint);
+      await this.ctx.storage.put("phones", asked.leave ? others : [...others, phone].slice(-MAX_NOTIFIED_PHONES));
+      return jsonResp(200, { ok: true });
+    }
+
+    // A sealed destination that waits here until the car is online. A new one replaces the last one. Once the car may have
+    // it, it can't be cancelled any more.
+    if (request.method === "POST" && apiPath === "/api/later") {
+      const asked = await smallBody();
+      const refused = await signedOut();
+      if (refused) return refused;
+      if (typeof asked.text === "string") {
+        await this.ctx.storage.put("later", { id: crypto.randomUUID(), text: asked.text, atMs: Date.now(), tries: 0 });
+        await this.ctx.storage.delete("lastLater");
+      } else if (asked.clear) {
+        const later = await this.ctx.storage.get("later");
+        const isOnItsWay = !!later && later.id === this.deliveringId;
+        if (!isOnItsWay) await this.ctx.storage.delete("later");
+        if (isOnItsWay || !later || later.tries > 0) return jsonResp(409, { ok: false, error: "CAR_HAS_IT" });
+      } else return jsonResp(400, { ok: false, error: "INVALID_JSON" });
+      await this.setNextAlarm();
+      if (carWs && !asked.clear) this.ctx.waitUntil(this.deliverLater(carWs));
+      return jsonResp(200, { ok: true });
+    }
+
     if (request.method === "GET" && apiPath === "/api/state") {
       if (carWs) {
         try {
@@ -559,8 +750,6 @@ export class CarRelayDO extends DurableObject {
       if (rawBody.length > 4096) return jsonResp(413, { ok: false, error: "PAYLOAD_TOO_LARGE" });
       let cfg;
       try { cfg = JSON.parse(rawBody); } catch (_) { return jsonResp(400, { ok: false, error: "INVALID_JSON" }); }
-      // Checked again right before writing: all phones may have been signed out while the request was still coming in
-      const signedOut = async () => await this.ctx.storage.get("revoked") && jsonResp(401, { ok: false, error: "CAR_REVOKED" });
       if (cfg.clear) {
         await this.ctx.storage.delete("scheduledPrecond");
         await this.setNextAlarm();
@@ -658,8 +847,15 @@ export class CarRelayDO extends DurableObject {
     let msg;
     try { msg = JSON.parse(message); } catch (_) { return; }
 
+    if (msg.type === "sealed_note") {
+      if (msg.whenGone) await this.keepGoodbye(msg);
+      else if (typeof msg.text === "string" && msg.text.length <= MAX_NOTE_CHARS && await this.isNews(msg.id)) this.ctx.waitUntil(this.notifyPhones(msg.text, "news"));
+      return;
+    }
+
     if (msg.type === "sealed_state" && typeof msg.text === "string") {
       if (!await this.keepStatus("lastSealed", { text: msg.text, atMs: Date.now() })) return;
+      this.ctx.waitUntil(this.deliverLater(ws)); // its first word after it has connected, so it's ready
       const phones = this.ctx.getWebSockets("phone");
       if (phones.length === 0) return;
       const push = JSON.stringify({ type: "sealed", last: msg.text, online: true, ...await this.scheduleInfo() });
@@ -705,6 +901,10 @@ export class CarRelayDO extends DurableObject {
 
   async alarm() {
     await this.runSchedule();
+    await this.sayGoodbye();
+    const kept = await this.ctx.storage.get(["later", "lastLater"]);
+    if (Date.now() >= kept.get("later")?.atMs + LATER_KEEP_MS) await this.ctx.storage.delete("later");
+    if (Date.now() >= kept.get("lastLater")?.ts + DAY_MS) await this.ctx.storage.delete("lastLater");
     await this.setNextAlarm();
   }
 
@@ -755,6 +955,8 @@ export class CarRelayDO extends DurableObject {
       p.reject(new Error("closed"));
       this.pendingRpcs.delete(id);
     }
+    const wasCar = this.ctx.getTags(ws).includes("car");
+    if (wasCar && !this.ctx.getWebSockets("car").some(other => other !== ws)) await this.carIsGone();
   }
 
   async webSocketError(ws) {
