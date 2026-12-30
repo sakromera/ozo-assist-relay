@@ -14,14 +14,27 @@ const MAX_PHONE_SOCKETS = 10;
 const MAX_KEPT_CHARS = 16384; // of a status or an answer. A real one has about 3000.
 const MAX_SEALED_REQUEST_CHARS = 65536;
 
-// Android can share a place with OzO by opening its page with the place in the address. This keeps it on the phone:
-// without it, the relay would see the place.
-const SERVICE_WORKER = `self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
+// Keeps the page on the phone, so that it opens at once and without signal. A newer one is fetched meanwhile and shows the
+// next time. Android can also share a place with OzO by opening its page with the place in the address. That stays on the
+// phone, too: without this, the relay would see it.
+const SERVICE_WORKER = `const page = self.registration.scope;
+const fetchPage = () => fetch(page, { cache: "no-store" });
+async function keep(res) {
+  if (!res.ok || res.redirected) return;
+  const copy = res.clone(); // before the browser starts to read it
+  await (await caches.open("page")).put(page, copy);
+}
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", e => e.waitUntil(Promise.all([self.clients.claim(), fetchPage().then(keep).catch(() => {})])));
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
-  if (e.request.mode === "navigate" && url.search.includes("shared_")) {
+  if (e.request.mode !== "navigate") return;
+  if (url.search.includes("shared_")) {
     e.respondWith(Response.redirect(url.pathname + "#share=" + encodeURIComponent(url.search), 302));
+  } else if (url.origin + url.pathname.replace(/\\/$/, "") === page) {
+    const newest = fetchPage();
+    e.waitUntil(newest.then(keep).catch(() => {}));
+    e.respondWith(caches.match(page).catch(() => null).then(kept => kept || newest));
   }
 });
 `;

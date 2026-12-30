@@ -16,7 +16,7 @@ OzO Assist already uses OzO's shared relay by default. Deploy this one if you'd 
 
 ## Update
 
-If OzO Assist says that your relay is too old, delete the Worker in your Cloudflare dashboard and the copy in your GitHub account, then set it up again.
+The page on your phone comes from your relay, so it only changes when you renew the relay. Do that when the notes of a new OzO Assist version say so, or when the app says that your relay is too old: delete the Worker in your Cloudflare dashboard and the copy in your GitHub account, then [set it up](#set-up) again. With the same names it keeps its address, and your phones stay connected.
 
 ## Privacy
 
