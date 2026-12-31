@@ -10,12 +10,14 @@ const SCHEDULE_GRACE_MS = 5 * 60 * 1000;
 // All cars share one free daily allowance, so none may use up much of it. Far more than normal use needs.
 const MAX_PHONE_REQUESTS_PER_DAY = 5000;
 const MAX_CAR_MESSAGES_PER_DAY = 15000;
+const MAX_FRAMES_PER_DAY = 12000; // separate video budget so live watching never cuts off car controls
 const MAX_STATUSES_PER_DAY = 8000;
 const MAX_PHONE_SOCKETS = 10;
 const MAX_NOTES_PER_DAY = 100;
 const MAX_NOTIFIED_PHONES = 10;
 const MAX_KEPT_CHARS = 16384; // of a status or an answer. A real one has about 3000.
 const MAX_SEALED_REQUEST_CHARS = 65536;
+const MAX_FRAME_CHARS = 160 * 1024; // one sealed JPEG frame from the surround cameras; never stored
 const MAX_NOTE_CHARS = 2700; // so that it fits into a notification, which holds 4096 bytes
 
 // A car that says nothing for this long is gone, even if its connection still looks open
@@ -303,7 +305,8 @@ export class CarRelayDO extends DurableObject {
     if (count > max) return true;
     // The object forgets the rest when it sleeps. For the car that's fine: its messages cost a 20th of a request, only
     // a flood matters, and a flood keeps it awake.
-    if (who !== "car" || count % 20 === 0) await this.ctx.storage.put("usage", this.usage);
+    if (who !== "car" && who !== "frames") await this.ctx.storage.put("usage", this.usage);
+    else if (count % 50 === 0) await this.ctx.storage.put("usage", this.usage);
     return false;
   }
 
@@ -839,13 +842,42 @@ export class CarRelayDO extends DurableObject {
       if (!carSockets.includes(ws)) ws.close(1008, "read only");
       return;
     }
+    let msg;
+    try { msg = JSON.parse(message); } catch (_) { return; }
+
+    // Video frames have their own daily quota so watching live can never exhaust or disconnect car controls
+    if (msg.type === "sealed_frame") {
+      if (typeof msg.text !== "string" || msg.text.length > MAX_FRAME_CHARS) return;
+      if (await this.overLimit("frames", MAX_FRAMES_PER_DAY)) {
+        try { ws.send(JSON.stringify({ type: "stream_idle", reason: "daily_limit" })); } catch (_) {}
+        return;
+      }
+      const phones = this.ctx.getWebSockets("phone");
+      if (phones.length === 0) {
+        try { ws.send(JSON.stringify({ type: "stream_idle" })); } catch (_) {}
+        return;
+      }
+      const push = JSON.stringify({ type: "sealed_frame", text: msg.text });
+      for (const pws of phones) {
+        try { pws.send(push); } catch (_) {}
+      }
+      return;
+    }
+
     if (await this.overLimit("car", MAX_CAR_MESSAGES_PER_DAY)) {
       ws.close(1008, "daily limit");
       return;
     }
 
-    let msg;
-    try { msg = JSON.parse(message); } catch (_) { return; }
+    // Small terminal stream notices (timeout, parked_only, daily_limit) bypass the video frame quota so phones always hear why video stopped
+    if (msg.type === "sealed_frame_end") {
+      if (typeof msg.text !== "string" || msg.text.length > MAX_NOTE_CHARS) return;
+      const push = JSON.stringify({ type: "sealed_frame", text: msg.text });
+      for (const pws of this.ctx.getWebSockets("phone")) {
+        try { pws.send(push); } catch (_) {}
+      }
+      return;
+    }
 
     if (msg.type === "sealed_note") {
       if (msg.whenGone) await this.keepGoodbye(msg);
@@ -957,6 +989,11 @@ export class CarRelayDO extends DurableObject {
     }
     const wasCar = this.ctx.getTags(ws).includes("car");
     if (wasCar && !this.ctx.getWebSockets("car").some(other => other !== ws)) await this.carIsGone();
+    if (!wasCar && !this.ctx.getWebSockets("phone").some(other => other !== ws)) {
+      for (const carWs of this.ctx.getWebSockets("car")) {
+        try { carWs.send(JSON.stringify({ type: "stream_idle" })); } catch (_) {}
+      }
+    }
   }
 
   async webSocketError(ws) {
